@@ -3,9 +3,11 @@
 #include <shellapi.h>
 
 #include <algorithm>
+#include <cstring>
 #include <optional>
 #include <string>
 #include <variant>
+#include <vector>
 
 #include "flutter/generated_plugin_registrant.h"
 #include "resource.h"
@@ -22,6 +24,117 @@ constexpr int kCompactWidth = 392;
 constexpr int kCompactHeight = 760;
 constexpr int kCompactMargin = 12;
 constexpr int kCompactRadius = 26;
+// UTF-8 (vindo do Dart) para UTF-16.
+std::wstring Utf16(const std::string& s) {
+  if (s.empty()) return std::wstring();
+  const int n = MultiByteToWideChar(CP_UTF8, 0, s.data(),
+                                    static_cast<int>(s.size()), nullptr, 0);
+  std::wstring out(n, L'\0');
+  MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()),
+                      out.data(), n);
+  return out;
+}
+
+// true quando a barra de tarefas usa o tema claro (texto do icone fica escuro).
+bool TaskbarIsLight() {
+  DWORD v = 0;
+  DWORD size = sizeof(v);
+  if (RegGetValueW(HKEY_CURRENT_USER,
+                   L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+                   L"SystemUsesLightTheme", RRF_RT_REG_DWORD, nullptr, &v,
+                   &size) != ERROR_SUCCESS) {
+    return false;
+  }
+  return v != 0;
+}
+
+// Desenha [percent] num icone quadrado de [size] px, com fundo transparente.
+// O texto e renderizado em branco sobre preto e o brilho vira o alfa.
+HICON CreateBatteryIcon(int percent, int size, bool light_taskbar) {
+  const std::wstring text = std::to_wstring(percent);
+
+  BITMAPINFO bi = {};
+  bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+  bi.bmiHeader.biWidth = size;
+  bi.bmiHeader.biHeight = -size;  // de cima para baixo
+  bi.bmiHeader.biPlanes = 1;
+  bi.bmiHeader.biBitCount = 32;
+  bi.bmiHeader.biCompression = BI_RGB;
+
+  HDC screen = GetDC(nullptr);
+  HDC dc = CreateCompatibleDC(screen);
+  ReleaseDC(nullptr, screen);
+  void* bits = nullptr;
+  HBITMAP color = CreateDIBSection(dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+  if (!color || !bits) {
+    DeleteDC(dc);
+    return nullptr;
+  }
+  HGDIOBJ old_bmp = SelectObject(dc, color);
+  std::memset(bits, 0, static_cast<size_t>(size) * size * 4);
+
+  // Maior fonte em que o numero cabe na largura do icone.
+  HFONT font = nullptr;
+  for (int h = size + size / 8; h >= size / 3; --h) {
+    HFONT f = CreateFontW(-h, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
+                          DEFAULT_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS,
+                          ANTIALIASED_QUALITY, VARIABLE_PITCH, L"Segoe UI");
+    HGDIOBJ prev = SelectObject(dc, f);
+    SIZE ext = {};
+    GetTextExtentPoint32W(dc, text.c_str(), static_cast<int>(text.size()),
+                          &ext);
+    SelectObject(dc, prev);
+    if (ext.cx <= size) {
+      font = f;
+      break;
+    }
+    DeleteObject(f);
+  }
+  HGDIOBJ old_font = font ? SelectObject(dc, font) : nullptr;
+  SetBkMode(dc, TRANSPARENT);
+  SetTextColor(dc, RGB(255, 255, 255));
+  RECT rc = {0, 0, size, size};
+  DrawTextW(dc, text.c_str(), static_cast<int>(text.size()), &rc,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+  GdiFlush();
+  if (old_font) SelectObject(dc, old_font);
+  if (font) DeleteObject(font);
+
+  // Cor do texto: segue o tema da barra; vermelho com 20% ou menos.
+  BYTE r, g, b;
+  if (percent <= 20) {
+    r = light_taskbar ? 0xC4 : 0xFF;
+    g = light_taskbar ? 0x2B : 0x6B;
+    b = light_taskbar ? 0x1C : 0x6B;
+  } else {
+    r = g = b = light_taskbar ? 0x00 : 0xFF;
+  }
+  auto* px = static_cast<BYTE*>(bits);
+  for (int i = 0; i < size * size; ++i) {
+    BYTE* p = px + i * 4;  // BGRA
+    const BYTE a = std::max({p[0], p[1], p[2]});
+    p[0] = b;
+    p[1] = g;
+    p[2] = r;
+    p[3] = a;
+  }
+  SelectObject(dc, old_bmp);
+  DeleteDC(dc);
+
+  // Mascara monocromatica (ignorada quando o bitmap de cor tem alfa).
+  std::vector<BYTE> mask_bits(static_cast<size_t>((size + 15) / 16 * 2) * size,
+                              0);
+  HBITMAP mask = CreateBitmap(size, size, 1, 1, mask_bits.data());
+
+  ICONINFO ii = {};
+  ii.fIcon = TRUE;
+  ii.hbmColor = color;
+  ii.hbmMask = mask;
+  HICON icon = CreateIconIndirect(&ii);
+  DeleteObject(color);
+  DeleteObject(mask);
+  return icon;
+}
 }  // namespace
 
 FlutterWindow::FlutterWindow(const flutter::DartProject& project)
@@ -82,6 +195,31 @@ void FlutterWindow::SetupChannel() {
       [this](const flutter::MethodCall<flutter::EncodableValue>& call,
              std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>>
                  result) {
+        const std::string& method = call.method_name();
+        if (method == "setTrayBattery") {
+          int value = -1;
+          std::string tip = "MOONDROP PC";
+          if (const auto* map =
+                  std::get_if<flutter::EncodableMap>(call.arguments())) {
+            auto v = map->find(flutter::EncodableValue("value"));
+            if (v != map->end()) {
+              if (const int32_t* i = std::get_if<int32_t>(&v->second)) {
+                value = *i;
+              }
+            }
+            auto t = map->find(flutter::EncodableValue("tip"));
+            if (t != map->end()) {
+              if (const auto* str = std::get_if<std::string>(&t->second)) {
+                tip = *str;
+              }
+            }
+          }
+          tray_battery_ = value > 100 ? 100 : value;
+          tray_tip_ = Utf16(tip);
+          UpdateTrayIcon();
+          result->Success();
+          return;
+        }
         bool arg = false;
         if (const auto* a = call.arguments()) {
           if (const bool* b = std::get_if<bool>(a)) arg = *b;
@@ -121,9 +259,39 @@ void FlutterWindow::AddTrayIcon() {
   nid.uID = kTrayId;
   nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
   nid.uCallbackMessage = kTrayMessage;
-  nid.hIcon = LoadIconW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDI_APP_ICON));
-  wcscpy_s(nid.szTip, L"MOONDROP PC");
+  nid.hIcon = CurrentTrayIcon();
+  wcsncpy_s(nid.szTip, tray_tip_.c_str(), _TRUNCATE);
   tray_added_ = Shell_NotifyIconW(NIM_ADD, &nid) != FALSE;
+}
+
+// Icone a mostrar agora: o numero da bateria ou o icone do app.
+HICON FlutterWindow::CurrentTrayIcon() {
+  HICON fresh = nullptr;
+  if (tray_battery_ >= 0) {
+    const UINT dpi = GetDpiForWindow(GetHandle());
+    const int size = GetSystemMetricsForDpi(SM_CXSMICON, dpi);
+    fresh = CreateBatteryIcon(tray_battery_, size, TaskbarIsLight());
+  }
+  // O Explorer guarda a propria copia do icone, entao o anterior ja pode sair.
+  if (battery_icon_) DestroyIcon(battery_icon_);
+  battery_icon_ = fresh;
+  if (fresh) return fresh;
+  return LoadIconW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDI_APP_ICON));
+}
+
+void FlutterWindow::UpdateTrayIcon() {
+  if (!tray_added_) {
+    AddTrayIcon();
+    return;
+  }
+  NOTIFYICONDATAW nid = {};
+  nid.cbSize = sizeof(nid);
+  nid.hWnd = GetHandle();
+  nid.uID = kTrayId;
+  nid.uFlags = NIF_ICON | NIF_TIP;
+  nid.hIcon = CurrentTrayIcon();
+  wcsncpy_s(nid.szTip, tray_tip_.c_str(), _TRUNCATE);
+  Shell_NotifyIconW(NIM_MODIFY, &nid);
 }
 
 void FlutterWindow::RemoveTrayIcon() {
@@ -134,6 +302,10 @@ void FlutterWindow::RemoveTrayIcon() {
   nid.uID = kTrayId;
   Shell_NotifyIconW(NIM_DELETE, &nid);
   tray_added_ = false;
+  if (battery_icon_) {
+    DestroyIcon(battery_icon_);
+    battery_icon_ = nullptr;
+  }
 }
 
 void FlutterWindow::ShowTrayMenu() {
@@ -230,6 +402,16 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
     return 0;
   }
   switch (message) {
+    case WM_SETTINGCHANGE:
+      // Tema claro/escuro da barra mudou: redesenha o numero na cor certa.
+      if (lparam && tray_battery_ >= 0 &&
+          wcscmp(reinterpret_cast<LPCWSTR>(lparam), L"ImmersiveColorSet") == 0) {
+        UpdateTrayIcon();
+      }
+      break;
+    case WM_DPICHANGED:
+      if (tray_battery_ >= 0) UpdateTrayIcon();
+      break;
     case WM_COMMAND:
       switch (LOWORD(wparam)) {
         case kCmdOpen:

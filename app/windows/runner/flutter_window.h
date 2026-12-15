@@ -8,6 +8,7 @@
 #include <flutter/standard_method_codec.h>
 
 #include <memory>
+#include <string>
 
 #include "win32_window.h"
 
@@ -31,6 +32,8 @@ class FlutterWindow : public Win32Window {
   void AddTrayIcon();
   void RemoveTrayIcon();
   void ShowTrayMenu();
+  void UpdateTrayIcon();
+  HICON CurrentTrayIcon();
   void SetCompact(bool compact);
   void ToggleCompact();
   void NotifyMode();
@@ -52,6 +55,11 @@ class FlutterWindow : public Win32Window {
   ULONGLONG last_hide_tick_ = 0;
   RECT full_rect_ = {0, 0, 0, 0};
   UINT taskbar_created_msg_ = 0;
+
+  // Bateria no icone da bandeja: -1 = icone normal do app.
+  int tray_battery_ = -1;
+  std::wstring tray_tip_ = L"MOONDROP PC";
+  HICON battery_icon_ = nullptr;
 };
 
 #endif  // RUNNER_FLUTTER_WINDOW_H_

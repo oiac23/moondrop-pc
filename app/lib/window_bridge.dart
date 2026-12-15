@@ -25,6 +25,9 @@ class WindowBridge {
 
   static Future<void> setCompact(bool v) => _invoke('setCompact', v);
   static Future<void> setCloseToTray(bool v) => _invoke('setCloseToTray', v);
+  /// Mostra [percent] no ícone da bandeja (null volta ao ícone normal) e troca a dica.
+  static Future<void> setTrayBattery(int? percent, String tip) =>
+      _invoke('setTrayBattery', {'value': percent ?? -1, 'tip': tip});
   static Future<void> quit() => _invoke('quit');
 
   static Future<void> _invoke(String method, [Object? arg]) async {

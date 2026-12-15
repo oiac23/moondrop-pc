@@ -43,6 +43,23 @@ class SettingsPage extends StatelessWidget {
           ),
           const SizedBox(height: 14),
           McCard(
+            child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              const Text('Bateria no ícone da bandeja',
+                  style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600)),
+              const SizedBox(height: 4),
+              const Text('Troca o ícone pelo número da bateria enquanto o fone está conectado',
+                  style: TextStyle(color: Mc.sub)),
+              const SizedBox(height: 14),
+              Wrap(spacing: 10, runSpacing: 10, children: [
+                for (final o in TrayBattery.values)
+                  PillButton(o.label,
+                      filled: dev.trayBattery == o,
+                      onTap: () => dev.setTrayBattery(o)),
+              ]),
+            ]),
+          ),
+          const SizedBox(height: 14),
+          McCard(
             child: Row(children: [
               const Expanded(
                 child: Text('Painel compacto da bandeja',

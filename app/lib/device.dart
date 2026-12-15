@@ -1,12 +1,26 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
 
 import 'gaia.dart';
 import 'spp_windows.dart';
 import 'window_bridge.dart';
+
+/// O que o ícone da bandeja mostra.
+enum TrayBattery {
+  icon('Só o ícone'),
+  lowest('Menor bateria'),
+  average('Média dos dois');
+
+  const TrayBattery(this.label);
+  final String label;
+
+  static TrayBattery fromName(String? n) =>
+      values.firstWhere((v) => v.name == n, orElse: () => icon);
+}
 
 class PairedDevice {
   PairedDevice(this.name, this.mac);
@@ -40,6 +54,7 @@ class MoondropDevice extends ChangeNotifier {
   // Preferências (salvas em %APPDATA%\moondrop_pc\config.json)
   bool autoConnect = true; // conecta ao abrir e reconecta se o fone cair
   bool closeToTray = false; // fechar a janela minimiza para a bandeja
+  TrayBattery trayBattery = TrayBattery.icon; // número de bateria no ícone da bandeja
   Timer? _retry;
   bool _manualOff = false; // o usuário pediu para desconectar: não reconectar sozinho
 
@@ -55,6 +70,7 @@ class MoondropDevice extends ChangeNotifier {
       mac = (j['mac'] as String?) ?? '';
       autoConnect = (j['autoConnect'] as bool?) ?? true;
       closeToTray = (j['closeToTray'] as bool?) ?? false;
+      trayBattery = TrayBattery.fromName(j['trayBattery'] as String?);
       WindowBridge.setCloseToTray(closeToTray);
       notifyListeners();
     } catch (_) {}
@@ -64,7 +80,12 @@ class MoondropDevice extends ChangeNotifier {
     try {
       await _cfg.parent.create(recursive: true);
       await _cfg.writeAsString(jsonEncode(
-          {'mac': mac, 'autoConnect': autoConnect, 'closeToTray': closeToTray}));
+          {
+            'mac': mac,
+            'autoConnect': autoConnect,
+            'closeToTray': closeToTray,
+            'trayBattery': trayBattery.name,
+          }));
     } catch (_) {}
   }
 
@@ -86,6 +107,47 @@ class MoondropDevice extends ChangeNotifier {
     WindowBridge.setCloseToTray(v);
     notifyListeners();
     await _saveConfig();
+  }
+
+  Future<void> setTrayBattery(TrayBattery v) async {
+    trayBattery = v;
+    notifyListeners();
+    await _saveConfig();
+  }
+
+  /// Valor a desenhar no ícone da bandeja (null = ícone normal).
+  /// Ignora leituras fora de 0..100 (lado sem dado).
+  int? get trayBatteryValue {
+    if (!connected || trayBattery == TrayBattery.icon) return null;
+    final ps = [for (final b in battery) if (b.percent <= 100) b.percent];
+    if (ps.isEmpty) return null;
+    return switch (trayBattery) {
+      TrayBattery.lowest => ps.reduce(math.min),
+      _ => (ps.reduce((a, b) => a + b) / ps.length).round(),
+    };
+  }
+
+  String get _trayTip {
+    if (!connected || battery.isEmpty) return 'MOONDROP PC';
+    String side(int id) => id == 1 ? 'L' : (id == 2 ? 'R' : '$id');
+    final parts = [
+      for (final b in battery) if (b.percent <= 100) '${side(b.id)} ${b.percent}%'
+    ];
+    return parts.isEmpty ? 'MOONDROP PC' : 'MOONDROP PC\n${parts.join(' · ')}';
+  }
+
+  String? _lastTray;
+
+  /// Todo aviso de mudança também atualiza a bandeja (só envia se algo mudou).
+  @override
+  void notifyListeners() {
+    super.notifyListeners();
+    final v = trayBatteryValue;
+    final tip = _trayTip;
+    final key = '$v|$tip';
+    if (key == _lastTray) return;
+    _lastTray = key;
+    WindowBridge.setTrayBattery(v, tip);
   }
 
   /// Chamado ao abrir o app: conecta sozinho ao último fone, se configurado.
