@@ -1,0 +1,28 @@
+name: Build Windows
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Build
+        working-directory: app
+        run: |
+          flutter --version
+          flutter pub get
+          flutter build windows --release
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MOONDROP_PC-windows-${{ github.sha }}
+          path: app/build/windows/x64/runner/Release/
